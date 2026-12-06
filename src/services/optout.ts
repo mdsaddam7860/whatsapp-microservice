@@ -1,7 +1,17 @@
 import { prisma, Prisma } from "../lib/prisma.js";
 import { notifyLeadGenerator } from "./notifier.js";
 
-export type OptOutReason = "USER_BUTTON" | "USER_KEYWORD" | "ADMIN";
+export const STOP_DRIP_REASONS = [
+  "APPLIED",
+  "CALL_BOOKED",
+  "ONBOARDED",
+  "CONVERTED",
+  "MANUAL_OPT_OUT",
+  "ADMIN",
+] as const;
+
+export type StopDripReason = (typeof STOP_DRIP_REASONS)[number];
+export type OptOutReason = "USER_BUTTON" | "USER_KEYWORD" | StopDripReason;
 
 /**
  * Opts a lead out: isInterested=false, archivedAt set, a do-not-contact snapshot
@@ -9,7 +19,11 @@ export type OptOutReason = "USER_BUTTON" | "USER_KEYWORD" | "ADMIN";
  * The Lead row is kept so status lookups keep working. Idempotent.
  * Returns true if the lead changed state.
  */
-export async function optOutLead(placeId: string, reason: OptOutReason): Promise<boolean> {
+export async function optOutLead(
+  placeId: string,
+  reason: OptOutReason,
+  options: { notify?: boolean } = {},
+): Promise<boolean> {
   const result = await prisma.$transaction(async (tx) => {
     const lead = await tx.lead.findUnique({ where: { placeId } });
     if (!lead || !lead.isInterested) return null;
@@ -32,7 +46,9 @@ export async function optOutLead(placeId: string, reason: OptOutReason): Promise
   });
 
   if (!result) return false;
-  notifyLeadGenerator("OPTED_OUT", result);
+  if (options.notify !== false) {
+    notifyLeadGenerator("OPTED_OUT", result, { reason, detail: reason });
+  }
   return true;
 }
 

@@ -1,0 +1,135 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SendStatus {
+  PENDING   // slot claimed, request in flight (or ambiguous after a timeout)
+  SENT      // accepted by WhatsApp Cloud API
+  DELIVERED
+  READ
+  FAILED    // definitively not sent; may be retried
+}
+
+model Lead {
+  placeId            String    @id
+  name               String
+  category           String?
+  niche              String?
+  phone              String? // E.164, only set when it is a WhatsApp-capable (mobile) number
+  rawPhone           String? // original value from the LeadAdmin PRO payload
+  address            String?
+  subArea            String?
+  city               String?
+  websiteUrl         String?
+  rating             Float?
+  auditIssues        String[]
+  leadType           String // NO_WEBSITE | BROKEN_SITE | POOR_SEO | HEALTHY
+  auditScore         Int?
+  hasSsl             Boolean?
+  serviceType        String? // web_development | ai_automation | api_integration; null = legacy generic set
+
+  // Drip state
+  isSent             Boolean   @default(false)
+  sentMessageNumber  Int       @default(0) // 0..15
+  isInterested       Boolean   @default(true)
+  lastSentAt         DateTime?
+  lastInboundAt      DateTime?
+  awaitingHumanReply Boolean   @default(false)
+  lastError          String?
+  failedAttempts     Int       @default(0)
+  isUnreachable      Boolean   @default(false) // number is not on WhatsApp / undeliverable
+  archivedAt         DateTime? // set when opted out (row is kept so status lookups still work)
+
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  sendLogs           SendLog[]
+  chatMessages       ChatMessage[]
+
+  @@index([isInterested, sentMessageNumber, lastSentAt])
+  @@index([phone])
+}
+
+/// Do-not-contact snapshot. Also used as a phone suppression list on import.
+model ArchivedLead {
+  id         String   @id @default(cuid())
+  placeId    String?  @unique
+  phone      String?
+  reason     String // USER_BUTTON | USER_KEYWORD | ADMIN
+  snapshot   Json?
+  archivedAt DateTime @default(now())
+
+  @@index([phone])
+}
+
+model SendLog {
+  id            String     @id @default(cuid())
+  placeId       String
+  lead          Lead       @relation(fields: [placeId], references: [placeId], onDelete: Cascade)
+  messageNumber Int
+  templateName  String
+  status        SendStatus @default(PENDING)
+  waMessageId   String?    @unique
+  errorCode     Int?
+  error         String?
+  attempts      Int        @default(1)
+  sentAt        DateTime?
+  deliveredAt   DateTime?
+  readAt        DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  // Idempotency: message N can only ever be claimed once per lead.
+  @@unique([placeId, messageNumber])
+}
+
+/// Two-way conversation log (inbound replies/button taps, outbound templates, auto-replies and manual replies).
+model ChatMessage {
+  id          String   @id @default(cuid())
+  placeId     String
+  direction   String // INBOUND | OUTBOUND
+  messageType String // TEXT | BUTTON | TEMPLATE
+  body        String
+  wamid       String?  @unique
+  createdAt   DateTime @default(now())
+
+  lead        Lead     @relation(fields: [placeId], references: [placeId], onDelete: Cascade)
+
+  @@index([placeId, createdAt])
+}
+
+model WebhookEvent {
+  id          String    @id @default(cuid())
+  eventKey    String    @unique // wamid for messages, wamid:status for statuses -> dedupes Meta retries
+  type        String // MESSAGE | STATUS
+  waId        String?
+  payload     Json
+  processedAt DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model RunReport {
+  id          String    @id @default(cuid())
+  trigger     String // CRON | MANUAL | BATCH_API
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+  eligible    Int       @default(0)
+  attempted   Int       @default(0)
+  sent        Int       @default(0)
+  failed      Int       @default(0)
+  skipped     Int       @default(0)
+  completed   Int       @default(0) // leads that reached message 15 in this run
+  aborted     Boolean   @default(false)
+  abortReason String?
+}
+
+/// Runtime overrides pushed from the CRM (Meta credentials, pause switch, webhook target).
+model ServiceConfig {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}

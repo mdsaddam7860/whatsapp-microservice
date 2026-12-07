@@ -8,6 +8,7 @@ import type { Lead } from "../generated/prisma/client.js";
 import { SERVICES } from "../templates/definitions.js";
 import { sendManualReply } from "../services/chat.js";
 import { trackBatch, runBatchSend } from "../services/sender.js";
+import { optOutLead, STOP_DRIP_REASONS } from "../services/optout.js";
 
 const MAX_IMPORT = 1000;
 
@@ -112,5 +113,30 @@ export async function integrationRoutes(app: FastifyInstance) {
     if (!body.success) return reply.code(400).send({ success: false, error: "Expected { placeIds: string[] } (max 500)" });
     const leads = await prisma.lead.findMany({ where: { placeId: { in: body.data.placeIds } } });
     return { success: true, statuses: leads.map(statusDto) };
+  });
+
+  // Stop automated drip for a lead (called by LeadAdmin PRO when a lead applies, books a call, or onboards).
+  const stopLeadBody = z.object({
+    reason: z.enum(STOP_DRIP_REASONS).default("ONBOARDED"),
+    syncBack: z.boolean().default(false),
+  });
+  app.post<{ Params: { placeId: string } }>("/api/integration/leads/:placeId/stop", async (req, reply) => {
+    const body = stopLeadBody.safeParse(req.body ?? {});
+    if (!body.success) {
+      return reply.code(400).send({ success: false, error: body.error.issues });
+    }
+    const { placeId } = req.params;
+    const existing = await prisma.lead.findUnique({ where: { placeId }, select: { placeId: true } });
+    if (!existing) {
+      return reply.code(404).send({ success: false, error: "Lead not found" });
+    }
+    const changed = await optOutLead(placeId, body.data.reason, { notify: body.data.syncBack });
+    return {
+      success: true,
+      placeId,
+      isInterested: false,
+      reason: body.data.reason,
+      alreadyStopped: !changed,
+    };
   });
 }

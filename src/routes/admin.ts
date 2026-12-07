@@ -3,7 +3,7 @@ import { z } from "zod";
 import { env } from "../config/env.js";
 import { requireApiKey } from "../lib/auth.js";
 import { prisma, Prisma } from "../lib/prisma.js";
-import { optOutLead } from "../services/optout.js";
+import { optOutLead, STOP_DRIP_REASONS } from "../services/optout.js";
 import { isDripRunning, runDailyDrip, sendNextMessage } from "../services/sender.js";
 import { getMaskedConfig, updateConfig } from "../services/runtimeConfig.js";
 
@@ -22,6 +22,7 @@ const patchBody = z
   .object({
     isInterested: z.literal(false).optional(), // manual opt-out only; re-enabling is intentionally not allowed
     awaitingHumanReply: z.boolean().optional(), // team clears the flag after following up
+    reason: z.enum(STOP_DRIP_REASONS).optional(), // optional archive reason when stopping drip
   })
   .refine((b) => b.isInterested !== undefined || b.awaitingHumanReply !== undefined, {
     message: "Provide isInterested:false and/or awaitingHumanReply",
@@ -63,12 +64,12 @@ export async function adminRoutes(app: FastifyInstance) {
       ...(awaitingHumanReply !== undefined ? { awaitingHumanReply } : {}),
       ...(search
         ? {
-            OR: [
-              { name: { contains: search, mode: "insensitive" } },
-              { phone: { contains: search } },
-              { placeId: search },
-            ],
-          }
+          OR: [
+            { name: { contains: search, mode: "insensitive" } },
+            { phone: { contains: search } },
+            { placeId: search },
+          ],
+        }
         : {}),
     };
     const [total, data] = await Promise.all([
@@ -107,7 +108,7 @@ export async function adminRoutes(app: FastifyInstance) {
     if (!(await prisma.lead.findUnique({ where: { placeId }, select: { placeId: true } }))) {
       return reply.code(404).send({ success: false, error: "Lead not found" });
     }
-    if (body.data.isInterested === false) await optOutLead(placeId, "ADMIN");
+    if (body.data.isInterested === false) await optOutLead(placeId, body.data.reason ?? "ADMIN");
     if (body.data.awaitingHumanReply !== undefined && body.data.isInterested === undefined) {
       await prisma.lead.update({ where: { placeId }, data: { awaitingHumanReply: body.data.awaitingHumanReply } });
     }

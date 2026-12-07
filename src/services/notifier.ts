@@ -24,6 +24,7 @@ export interface LeadSnapshot {
 export interface EventExtra {
   messageNumber?: number;
   waMessageId?: string;
+  reason?: string;
   detail?: string;
 }
 

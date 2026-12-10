@@ -39,6 +39,7 @@ model Lead {
   isInterested       Boolean   @default(true)
   lastSentAt         DateTime?
   lastInboundAt      DateTime?
+  aiPaused           Boolean   @default(false)
   awaitingHumanReply Boolean   @default(false)
   lastError          String?
   failedAttempts     Int       @default(0)
@@ -49,6 +50,7 @@ model Lead {
   updatedAt          DateTime  @updatedAt
   sendLogs           SendLog[]
   chatMessages       ChatMessage[]
+  
 
   @@index([isInterested, sentMessageNumber, lastSentAt])
   @@index([phone])

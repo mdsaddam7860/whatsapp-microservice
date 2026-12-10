@@ -7,6 +7,8 @@ import { recordChat, serviceDetailsText, type ChatMessageType } from "./chat.js"
 import { notifyLeadGenerator } from "./notifier.js";
 import { optOutByPhone } from "./optout.js";
 import { sendWhatsAppText } from "./whatsapp.js";
+import { scheduleAiReply } from "./aiResponder.js";
+import { env } from "../config/env.js";
 
 // --- Meta webhook payload (only the parts we use) --------------------------
 interface WaMessage {
@@ -112,17 +114,33 @@ async function handleMessage(msg: WaMessage): Promise<void> {
     await prisma.lead.updateMany({ where: { phone }, data: { lastInboundAt: now } });
     const changed = await optOutByPhone(phone, kind === "OPT_OUT_BUTTON" ? "USER_BUTTON" : "USER_KEYWORD");
     logger.info({ phone, kind, changed }, "Lead opted out");
-  } else if (kind === "SERVICE_DETAILS") {
-    await handleServiceDetails(phone, chatOwner, now);
   } else if (kind === "HUMAN_REPLY") {
-    const leads = await prisma.lead.findMany({ where: { phone }, select: { placeId: true } });
-    // Flag only; the drip keeps running by design.
-    await prisma.lead.updateMany({ where: { phone }, data: { lastInboundAt: now, awaitingHumanReply: true } });
-    for (const { placeId } of leads) {
-      const lead = await prisma.lead.findUnique({ where: { placeId } });
-      if (lead) notifyLeadGenerator("REPLIED", lead);
+    const leads = await prisma.lead.findMany({
+      where: { phone },
+      select: { placeId: true, aiPaused: true },
+    });
+
+    const primary = leads.find((l) => l.placeId === chatOwner);
+    const aiWillHandle = Boolean(
+      env.AI_AUTO_REPLY_ENABLED && chatOwner && primary && !primary.aiPaused
+    );
+
+    if (aiWillHandle) {
+      await prisma.lead.updateMany({ where: { phone }, data: { lastInboundAt: now } });
+      scheduleAiReply(chatOwner!);
+      logger.info({ phone, chatOwner }, "Inbound reply queued for AI responder");
+    } else {
+      // Flag only; the drip keeps running by design.
+      await prisma.lead.updateMany({
+        where: { phone },
+        data: { lastInboundAt: now, awaitingHumanReply: true },
+      });
+      for (const { placeId } of leads) {
+        const lead = await prisma.lead.findUnique({ where: { placeId } });
+        if (lead) notifyLeadGenerator("REPLIED", lead);
+      }
+      logger.info({ phone, leads: leads.length }, "Inbound reply flagged for human follow-up");
     }
-    logger.info({ phone, leads: leads.length }, "Inbound reply flagged for human follow-up");
   }
 
   await prisma.webhookEvent.update({ where: { eventKey: msg.id }, data: { processedAt: now } });

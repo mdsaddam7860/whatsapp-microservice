@@ -75,6 +75,12 @@ const schema = z.object({
   // Dev only: send this already-approved, parameterless template (e.g. Meta's `hello_world`)
   // instead of biz_seq_NN. Refused when NODE_ENV=production.
   TEST_TEMPLATE_OVERRIDE: optionalString,
+
+  GEMINI_API_KEY: optionalString,
+  GEMINI_MODEL: optionalString,
+  AI_AUTO_REPLY_ENABLED: bool,
+  AI_TEST_PHONES: optionalString,
+  AI_DEBOUNCE_MS: optionalString,
 });
 
 const parsed = schema.safeParse(process.env);

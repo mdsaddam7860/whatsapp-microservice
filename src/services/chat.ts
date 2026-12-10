@@ -54,6 +54,13 @@ export async function sendManualReply(placeId: string, text: string): Promise<Ma
   try {
     const wamid = await sendWhatsAppText({ toE164: lead.phone, text, previewUrl: true });
     await recordChat({ placeId, direction: "OUTBOUND", messageType: "TEXT", body: text, wamid });
+
+    await prisma.lead.update({
+      where: { placeId },
+      data: { aiPaused: true, awaitingHumanReply: false },
+    });
+
+
     return { ok: true, wamid };
   } catch (err) {
     const msg = err instanceof WhatsAppError ? err.message : (err as Error).message;

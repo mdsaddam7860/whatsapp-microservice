@@ -81,6 +81,12 @@ const schema = z.object({
   AI_AUTO_REPLY_ENABLED: bool,
   AI_TEST_PHONES: optionalString,
   AI_DEBOUNCE_MS: optionalString,
+
+  TEAM_ALERT_PHONES: optionalString,
+  TEAM_ALERT_TEMPLATE: optionalString,
+  TEAM_ALERT_LANG: optionalString,
+  TEAM_ALERT_COOLDOWN_MS: optionalString,
+  CRM_DASHBOARD_URL: optionalString,
 });
 
 const parsed = schema.safeParse(process.env);

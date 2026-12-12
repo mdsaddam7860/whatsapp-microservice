@@ -1,16 +1,22 @@
-import { normalizeText, stopKeywords } from "../config/env.js";
+import { env, normalizeText, stopKeywords } from "../config/env.js";
 import { logger } from "../lib/logger.js";
 import { prisma, Prisma } from "../lib/prisma.js";
 import { BUTTON_PAYLOAD, DETAILS_BUTTON_PAYLOAD } from "../templates/definitions.js";
 import { waIdToE164 } from "../utils/phone.js";
+import { scheduleAiReply } from "./aiResponder.js";
 import { recordChat, serviceDetailsText, type ChatMessageType } from "./chat.js";
 import { notifyLeadGenerator } from "./notifier.js";
 import { optOutByPhone } from "./optout.js";
+import { notifyTeamOnWhatsApp } from "./teamNotifier.js";
 import { sendWhatsAppText } from "./whatsapp.js";
-import { scheduleAiReply } from "./aiResponder.js";
-import { env } from "../config/env.js";
 
 // --- Meta webhook payload (only the parts we use) --------------------------
+
+const DETAILS_TRIGGERS = new Set([
+  normalizeText(DETAILS_BUTTON_PAYLOAD), // "GET SERVICE DETAILS"
+  normalizeText("View Our Services"),
+]);
+
 interface WaMessage {
   id: string;
   from: string;
@@ -46,8 +52,6 @@ export function matchesStopKeyword(text: string): boolean {
 
 export type InboundKind = "OPT_OUT_BUTTON" | "OPT_OUT_KEYWORD" | "SERVICE_DETAILS" | "HUMAN_REPLY" | "IGNORE";
 
-const DETAILS_TRIGGER = normalizeText(DETAILS_BUTTON_PAYLOAD); // "GET SERVICE DETAILS"
-
 export function classifyMessage(msg: WaMessage): InboundKind {
   const buttonPayload = msg.button?.payload ?? msg.interactive?.button_reply?.id;
   const buttonText = msg.button?.text ?? msg.interactive?.button_reply?.title;
@@ -56,8 +60,10 @@ export function classifyMessage(msg: WaMessage): InboundKind {
   }
   const text = msg.text?.body ?? buttonText ?? msg.interactive?.list_reply?.title;
   if (text && matchesStopKeyword(text)) return "OPT_OUT_KEYWORD";
-  // "Get Service Details" (button payload, button text, or the words typed): auto-reply, then still flag a human.
-  if ([buttonPayload, buttonText, text].some((v) => !!v && normalizeText(v) === DETAILS_TRIGGER)) return "SERVICE_DETAILS";
+  // "Get Service Details" / "View Our Services" (button payload, button text, or typed): auto-reply, then flag a human.
+  if ([buttonPayload, buttonText, text].some((v) => !!v && DETAILS_TRIGGERS.has(normalizeText(v)))) {
+    return "SERVICE_DETAILS";
+  }
   // Any other inbound content (text, media, other buttons) means a human should look.
   if (["text", "button", "interactive", "image", "audio", "video", "document", "voice", "sticker", "location", "contacts"].includes(msg.type)) {
     return "HUMAN_REPLY";
@@ -106,14 +112,17 @@ async function handleMessage(msg: WaMessage): Promise<void> {
   const phone = waIdToE164(msg.from);
   const kind = classifyMessage(msg);
   const now = new Date();
+  const inboundLine = inboundChatLine(msg);
 
   const chatOwner = kind === "IGNORE" ? null : await primaryLeadId(phone);
-  if (chatOwner) await recordChat({ placeId: chatOwner, direction: "INBOUND", wamid: msg.id, ...inboundChatLine(msg) });
+  if (chatOwner) await recordChat({ placeId: chatOwner, direction: "INBOUND", wamid: msg.id, ...inboundLine });
 
   if (kind === "OPT_OUT_BUTTON" || kind === "OPT_OUT_KEYWORD") {
     await prisma.lead.updateMany({ where: { phone }, data: { lastInboundAt: now } });
     const changed = await optOutByPhone(phone, kind === "OPT_OUT_BUTTON" ? "USER_BUTTON" : "USER_KEYWORD");
     logger.info({ phone, kind, changed }, "Lead opted out");
+  } else if (kind === "SERVICE_DETAILS") {
+    await handleServiceDetails(phone, chatOwner, now);
   } else if (kind === "HUMAN_REPLY") {
     const leads = await prisma.lead.findMany({
       where: { phone },
@@ -139,6 +148,12 @@ async function handleMessage(msg: WaMessage): Promise<void> {
         const lead = await prisma.lead.findUnique({ where: { placeId } });
         if (lead) notifyLeadGenerator("REPLIED", lead);
       }
+      if (chatOwner) {
+        void notifyTeamOnWhatsApp(
+          chatOwner,
+          `New client message (AI paused): ${inboundLine.body || "[media]"}`
+        );
+      }
       logger.info({ phone, leads: leads.length }, "Inbound reply flagged for human follow-up");
     }
   }
@@ -147,17 +162,13 @@ async function handleMessage(msg: WaMessage): Promise<void> {
 }
 
 /**
- * The lead tapped "Get Service Details". That opens the 24h window, so reply immediately with the overview + purchase
- * link, flag the lead for a human, and tell the CRM (HUMAN_REPLY_NEEDED). Leads that opted out are never auto-replied to.
+ * The lead tapped "Get Service Details" / "View Our Services". That opens the 24h window, so reply immediately
+ * with the overview + purchase link, flag the lead for a human, notify the CRM (HUMAN_REPLY_NEEDED), and alert
+ * the sales team on WhatsApp. Leads that opted out are never auto-replied to.
  */
 async function handleServiceDetails(phone: string, chatOwner: string | null, now: Date): Promise<void> {
   const leads = await prisma.lead.findMany({ where: { phone } });
   const active = leads.filter((l) => l.isInterested && !l.archivedAt);
-
-  await prisma.lead.updateMany({
-    where: { phone, isInterested: true, archivedAt: null },
-    data: { lastInboundAt: now, awaitingHumanReply: true },
-  });
 
   if (active.length === 0) {
     await prisma.lead.updateMany({ where: { phone }, data: { lastInboundAt: now } });
@@ -166,20 +177,42 @@ async function handleServiceDetails(phone: string, chatOwner: string | null, now
   }
 
   const replyOwner = chatOwner && active.some((l) => l.placeId === chatOwner) ? chatOwner : active[0]!.placeId;
+  const primary = active.find((l) => l.placeId === replyOwner);
+  const aiEnabledForLead = Boolean(env.AI_AUTO_REPLY_ENABLED && primary && !primary.aiPaused);
+
+  // Only flag for human follow-up if AI is disabled or paused for this lead.
+  await prisma.lead.updateMany({
+    where: { phone, isInterested: true, archivedAt: null },
+    data: aiEnabledForLead
+      ? { lastInboundAt: now }
+      : { lastInboundAt: now, awaitingHumanReply: true },
+  });
+
   const text = serviceDetailsText();
   try {
     const wamid = await sendWhatsAppText({ toE164: phone, text, previewUrl: true });
     await recordChat({ placeId: replyOwner, direction: "OUTBOUND", messageType: "TEXT", body: text, wamid });
   } catch (err) {
-    // The lead is still flagged and the CRM still notified, so a human can follow up manually.
     logger.error({ phone, err: (err as Error).message }, "Service-details auto-reply failed");
   }
 
-  for (const { placeId } of active) {
-    const fresh = await prisma.lead.findUnique({ where: { placeId } });
-    if (fresh) notifyLeadGenerator("HUMAN_REPLY_NEEDED", fresh, { detail: "GET_SERVICE_DETAILS" });
+  if (!aiEnabledForLead) {
+    for (const { placeId } of active) {
+      const fresh = await prisma.lead.findUnique({ where: { placeId } });
+      if (fresh) notifyLeadGenerator("REPLIED", fresh, { detail: "GET_SERVICE_DETAILS" });
+    }
+    void notifyTeamOnWhatsApp(
+      replyOwner,
+      "Client tapped Get Service Details (AI paused) and received the service overview."
+    );
   }
-  logger.info({ phone, leads: active.length }, "Service details sent; lead flagged for human follow-up");
+
+  logger.info(
+    { phone, leads: active.length, aiEnabledForLead },
+    aiEnabledForLead
+      ? "Service details sent; AI remains active for follow-ups"
+      : "Service details sent; lead flagged for human follow-up"
+  );
 }
 
 async function handleStatus(st: WaStatus): Promise<void> {
@@ -242,4 +275,3 @@ export async function processWebhook(payload: WebhookPayload): Promise<void> {
     }
   }
 }
-

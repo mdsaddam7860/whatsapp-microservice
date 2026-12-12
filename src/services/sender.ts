@@ -113,11 +113,11 @@ export async function sendNextMessage(
       ...(env.TEST_TEMPLATE_OVERRIDE
         ? {}
         : {
-            quickReplyPayloads: [
-              { index: DETAILS_BUTTON_INDEX, payload: DETAILS_BUTTON_PAYLOAD },
-              { index: NOT_INTERESTED_BUTTON_INDEX, payload: BUTTON_PAYLOAD },
-            ],
-          }),
+          quickReplyPayloads: [
+            { index: DETAILS_BUTTON_INDEX, payload: DETAILS_BUTTON_PAYLOAD },
+            { index: NOT_INTERESTED_BUTTON_INDEX, payload: BUTTON_PAYLOAD },
+          ],
+        }),
     });
   } catch (err) {
     const e =
@@ -358,6 +358,8 @@ export async function runDailyDrip(trigger: "CRON" | "MANUAL"): Promise<RunSumma
       isInterested: true,
       isUnreachable: false,
       archivedAt: null,
+      aiPaused: false,
+      awaitingHumanReply: false,
       phone: { not: null },
       sentMessageNumber: { lt: TOTAL_MESSAGES },
       failedAttempts: { lt: env.MAX_FAILED_ATTEMPTS },

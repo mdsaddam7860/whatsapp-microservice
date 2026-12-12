@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { logger } from "../lib/logger.js";
 import { sendWhatsAppText } from "./whatsapp.js";
 import { notifyLeadGenerator } from "./notifier.js";
+import { notifyTeamOnWhatsApp } from "./teamNotifier.js";
 
 const ai = env.GEMINI_API_KEY
     ? new GoogleGenAI({ apiKey: env.GEMINI_API_KEY })
@@ -20,10 +21,12 @@ interface AiDecision {
     intent: "question" | "interested" | "pricing" | "not_interested" | "other";
     handoffToHuman: boolean;
     stopDrip: boolean;
+    summary: string;
 }
 
 const RESPONSE_SCHEMA = {
     type: Type.OBJECT,
+
     properties: {
         reply: {
             type: Type.STRING,
@@ -41,8 +44,13 @@ const RESPONSE_SCHEMA = {
             type: Type.BOOLEAN,
             description: "True if the lead asks to stop messages or is not interested.",
         },
+        summary: {
+            type: Type.STRING,
+            description: "1-2 sentence plain-text sales summary of what the client wants and why handoff is needed (no newlines).",
+        },
     },
-    required: ["reply", "intent", "handoffToHuman", "stopDrip"],
+    required: ["reply", "intent", "handoffToHuman", "stopDrip", "summary", "stopDrip"],
+
 };
 
 function isAllowedByTestFilter(phone: string): boolean {
@@ -161,6 +169,10 @@ async function processAiReply(placeId: string): Promise<void> {
 
         "Do not repeatedly pitch services after the customer declines.",
 
+        "When handoffToHuman=true, keep your reply brief and let the customer know a team member from SREV will reach out shortly to assist them.",
+
+        "SALES SUMMARY FIELD: Always populate 'summary' with a concise 1-2 sentence plain-text brief for the internal sales team (single line, no newlines or markdown). Include the service/package the client is interested in, any requirements or budget they shared, and the exact reason for handoff (e.g., wants a call, custom quote, ready to buy).",
+
         `LEAD CONTEXT: Business="${lead.name}", Niche="${lead.niche || "N/A"}", City="${lead.city || "N/A"}", Service="${lead.serviceType}", AuditIssues="${lead.auditIssues || "None"}".`,
     ].join("\n");
 
@@ -192,6 +204,11 @@ async function processAiReply(placeId: string): Promise<void> {
         });
         notifyLeadGenerator("REPLIED", fallbackLead);
         // notifyLeadGenerator("HUMAN_REPLY_NEEDED", fallbackLead, { preview: lastMsg.body });
+
+        void notifyTeamOnWhatsApp(
+            placeId,
+            `AI unavailable. Client's last message: ${lastMsg.body || "[media]"}`
+        );
         return;
     }
 
@@ -232,7 +249,12 @@ async function processAiReply(placeId: string): Promise<void> {
             decision.stopDrip ? "OPTED_OUT" : "REPLIED",
             updatedLead
         );
+        if (decision.handoffToHuman) {
+            void notifyTeamOnWhatsApp(placeId, decision.summary, true);
+        }
+
     }
+
 }
 
 async function generateWithRetry(params: Parameters<GoogleGenAI["models"]["generateContent"]>[0]) {
@@ -250,6 +272,7 @@ async function generateWithRetry(params: Parameters<GoogleGenAI["models"]["gener
 
             logger.warn({ attempt: attempt + 1, delayMs: delays[attempt] }, "Gemini transient error; retrying");
             await new Promise((r) => setTimeout(r, delays[attempt]));
+
         }
     }
     throw lastErr;
